@@ -40,6 +40,8 @@
 
 #include <cpr/error.h>
 #include <cpr/response.h>
+#include <cpr/session.h>
+#include <curl/curl.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -61,6 +63,7 @@
 #include "iceberg/catalog/rest/catalog_properties.h"
 #include "iceberg/catalog/rest/error_handlers.h"
 #include "iceberg/catalog/rest/http_client_internal.h"
+#include "iceberg/catalog/rest/idempotency_internal.h"
 #include "iceberg/test/matchers.h"
 #include "iceberg/util/url_encoder.h"
 
@@ -274,6 +277,8 @@ std::string ResponseBytes(int code, std::string_view body = "{}",
       "Connection: close\r\n\r\n{}",
       code, body.size(), extra_headers, body);
 }
+
+constexpr auto kUuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
 
 class CountingAuthSession final : public auth::AuthSession {
  public:
@@ -820,6 +825,171 @@ TEST(HttpClientTest, RetriesPostOn429WithTheSameAuthenticationAndBody) {
   EXPECT_THAT(requests[0], testing::EndsWith(R"({"updates":[]})"));
 }
 
+TEST(HttpClientTest, RetriesKeyedPostWithTheSameBodyKeyAndAuthentication) {
+  for (const bool disconnect : {false, true}) {
+    SCOPED_TRACE(disconnect);
+    LoopbackHttpServer server(std::vector<std::string>{
+        disconnect ? "" : ResponseBytes(500, "{}", "Retry-After: 1\r\n"),
+        ResponseBytes(200)});
+    ASSERT_TRUE(server.Start());
+    auto client = HttpClient::Make(
+        {}, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::minutes(1)},
+        server.url("/catalog"));
+    CountingAuthSession session;
+    auto response =
+        client->Post("v1/commit", R"({"updates":[]})", {{"iDeMpOtEnCy-KeY", kUuidV7}},
+                     *DefaultErrorHandler::Instance(), session);
+    EXPECT_EQ(session.calls, 1);
+    const auto requests = server.requests();
+#  ifdef CURL_PREREQFUNC_OK
+    ASSERT_THAT(response, IsOk());
+    ASSERT_EQ(requests.size(), 2);
+    EXPECT_EQ(requests[0], requests[1]);
+#  else
+    EXPECT_THAT(response, IsError(disconnect ? ErrorKind::kIOError
+                                             : ErrorKind::kInternalServerError));
+    ASSERT_EQ(requests.size(), 1);
+#  endif
+    const auto headers = RequestHeaders(requests[0]);
+    EXPECT_EQ(headers.at("Idempotency-Key"), kUuidV7);
+    EXPECT_EQ(headers.at("Authorization"), "Bearer attempt-1");
+    EXPECT_THAT(requests[0], testing::EndsWith(R"({"updates":[]})"));
+  }
+}
+
+TEST(HttpClientTest, PostRequiresValidKeyAndMatchingServerSupportToRetry) {
+  const HttpClientOptions supported{.max_retries = 1,
+                                    .idempotency_key_lifetime = std::chrono::seconds(30)};
+  auto check = [](const char* key, const HttpClientOptions& options,
+                  bool different_server = false) {
+    SCOPED_TRACE(key);
+    LoopbackHttpServer server(
+        std::vector<std::string>{ResponseBytes(500), ResponseBytes(200)});
+    ASSERT_TRUE(server.Start());
+    auto client = HttpClient::Make(
+        {}, options, different_server ? "https://catalog.example" : server.url(""));
+    CountingAuthSession session;
+    EXPECT_THAT(client->Post(server.url("/v1/commit"), "{}", {{"Idempotency-Key", key}},
+                             *DefaultErrorHandler::Instance(), session),
+                IsError(ErrorKind::kInternalServerError));
+    EXPECT_EQ(server.request_count(), 1);
+  };
+  for (const auto* value :
+       {"", "  ", "invalid", "017f22e2-79b0-4cc3-98c4-dc0c0c07398f"}) {
+    check(value, supported);
+  }
+  check(kUuidV7, {.max_retries = 1});
+  check(kUuidV7, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::seconds(0)});
+  check(kUuidV7, supported, /*different_server=*/true);
+}
+
+TEST(HttpClientTest, DefaultAndAuthHeadersCannotEnableKeyedPostRetries) {
+  LoopbackHttpServer server(ResponseBytes(500));
+  ASSERT_TRUE(server.Start());
+  auto client = HttpClient::Make(
+      {{"idempotency-key", kUuidV7}},
+      {.max_retries = 1, .idempotency_key_lifetime = std::chrono::minutes(1)});
+  CountingAuthSession session;
+  const auto url = server.url("/v1/commit");
+  const auto& handler = *DefaultErrorHandler::Instance();
+  EXPECT_THAT(client->Post(url, "{}", {}, handler, session),
+              IsError(ErrorKind::kInternalServerError));
+  auto auth_session = auth::AuthSession::MakeDefault({{"Idempotency-Key", kUuidV7}});
+  EXPECT_THAT(client->Post(url, "{}", {}, handler, *auth_session),
+              IsError(ErrorKind::kInternalServerError));
+  const auto requests = server.requests();
+  ASSERT_EQ(requests.size(), 2);
+  EXPECT_FALSE(RequestHeaders(requests[0]).contains("Idempotency-Key"));
+}
+
+TEST(HttpClientTest, KeyedPostCannotRetryOutsideCatalogPath) {
+  LoopbackHttpServer server(
+      std::vector<std::string>{ResponseBytes(500), ResponseBytes(200)});
+  ASSERT_TRUE(server.Start());
+  auto client = HttpClient::Make(
+      {}, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::minutes(1)},
+      server.url("/catalog"));
+  CountingAuthSession session;
+  EXPECT_THAT(client->Post("../other/v1/commit", "{}", {{"Idempotency-Key", kUuidV7}},
+                           *DefaultErrorHandler::Instance(), session),
+              IsError(ErrorKind::kInternalServerError));
+  EXPECT_EQ(server.request_count(), 1);
+}
+
+TEST(HttpClientTest, KeyedMutationsDoNotFallBackToUnkeyedRetriesAfterUrlChange) {
+  class SigningSession final : public auth::AuthSession {
+   public:
+    Result<HttpRequest> Authenticate(HttpRequest request) override {
+      request.url += "?signature=test";
+      return request;
+    }
+  } session;
+  for (const auto method : {HttpMethod::kPost, HttpMethod::kDelete}) {
+    SCOPED_TRACE(ToString(method));
+    LoopbackHttpServer server(std::vector<std::string>{
+        ResponseBytes(method == HttpMethod::kPost ? 429 : 500), ResponseBytes(200)});
+    ASSERT_TRUE(server.Start());
+    auto client = HttpClient::Make(
+        {}, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::minutes(1)});
+    const auto url = server.url("/v1/resource");
+    const std::unordered_map<std::string, std::string> headers{
+        {"Idempotency-Key", kUuidV7}};
+    const auto& handler = *DefaultErrorHandler::Instance();
+    auto response = method == HttpMethod::kPost
+                        ? client->Post(url, "{}", headers, handler, session)
+                        : client->Delete(url, {}, headers, handler, session);
+    EXPECT_FALSE(response.has_value());
+    EXPECT_EQ(server.request_count(), 1);
+  }
+}
+
+TEST(HttpClientTest, KeyedMutationsPreserveTheErrorBodyWhenRetryAfterExceedsLifetime) {
+  constexpr std::string_view kError =
+      R"({"error":{"code":500,"type":"ServerError","message":"original failure"}})";
+  for (const auto method : {HttpMethod::kPost, HttpMethod::kDelete}) {
+    SCOPED_TRACE(ToString(method));
+    LoopbackHttpServer server(std::vector<std::string>{
+        ResponseBytes(500, kError, "Retry-After: 2\r\n"), ResponseBytes(200)});
+    ASSERT_TRUE(server.Start());
+    auto client = HttpClient::Make(
+        {}, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::seconds(1)});
+    CountingAuthSession session;
+    const auto url = server.url("/v1/resource");
+    const std::unordered_map<std::string, std::string> headers{
+        {"Idempotency-Key", kUuidV7}};
+    const auto& handler = *DefaultErrorHandler::Instance();
+    auto response = method == HttpMethod::kPost
+                        ? client->Post(url, "{}", headers, handler, session)
+                        : client->Delete(url, {}, headers, handler, session);
+    EXPECT_THAT(response, IsError(ErrorKind::kInternalServerError));
+    EXPECT_THAT(response, HasErrorMessage("original failure"));
+    EXPECT_EQ(server.request_count(), 1);
+  }
+}
+
+TEST(HttpClientTest, ExpiredKeyStopsMutationsAfterConnectBeforeSending) {
+  LoopbackHttpServer server(ResponseBytes(200));
+  ASSERT_TRUE(server.Start());
+  for (const auto method : {HttpMethod::kPost, HttpMethod::kDelete}) {
+    SCOPED_TRACE(ToString(method));
+    detail::KeyWindow expired{
+        .start = std::chrono::steady_clock::now() - std::chrono::seconds(2),
+        .lifetime = std::chrono::seconds(1)};
+    cpr::Session session;
+    session.SetUrl(cpr::Url{server.url("/v1/resource")});
+    session.SetHeader(cpr::Header{{"Idempotency-Key", kUuidV7}});
+    auto status = detail::CheckKeyBeforeSend(session, expired);
+#  ifdef CURL_PREREQFUNC_OK
+    ASSERT_THAT(status, IsOk());
+    auto response = method == HttpMethod::kPost ? session.Post() : session.Delete();
+    EXPECT_EQ(response.error.code, cpr::ErrorCode::ABORTED_BY_CALLBACK);
+#  else
+    EXPECT_THAT(status, IsError(ErrorKind::kNotSupported));
+#  endif
+    EXPECT_EQ(server.request_count(), 0);
+  }
+}
+
 TEST(HttpClientTest, CommitPreservesUnknownStateOn503WithRetryAfter) {
   // A replay could return a conflict even though the first commit took effect.
   constexpr std::string_view kError =
@@ -837,18 +1007,25 @@ TEST(HttpClientTest, CommitPreservesUnknownStateOn503WithRetryAfter) {
 }
 
 TEST(HttpClientTest, PostFormLeavesRateLimitRetriesToOAuth) {
-  LoopbackHttpServer server(std::vector<std::string>{
-      ResponseBytes(429, R"({"error":"temporarily_unavailable"})", "Retry-After: 1\r\n"),
-      ResponseBytes(200)});
-  ASSERT_TRUE(server.Start());
-  HttpClient client;
-  CountingAuthSession session;
-  auto response =
-      client.PostForm(server.url("/token"), {{"grant_type", "client_credentials"}}, {},
-                      *OAuthErrorHandler::Instance(), session);
-  EXPECT_THAT(response, IsError(ErrorKind::kRestError));
-  EXPECT_THAT(response, HasErrorMessage("temporarily_unavailable"));
-  EXPECT_EQ(server.request_count(), 1);
+  for (const bool keyed : {false, true}) {
+    SCOPED_TRACE(keyed);
+    LoopbackHttpServer server(std::vector<std::string>{
+        ResponseBytes(429, R"({"error":"temporarily_unavailable"})",
+                      "Retry-After: 1\r\n"),
+        ResponseBytes(200)});
+    ASSERT_TRUE(server.Start());
+    auto client = HttpClient::Make(
+        {}, {.max_retries = 1, .idempotency_key_lifetime = std::chrono::minutes(1)});
+    CountingAuthSession session;
+    std::unordered_map<std::string, std::string> headers;
+    if (keyed) headers.emplace("Idempotency-Key", kUuidV7);
+    auto response =
+        client->PostForm(server.url("/token"), {{"grant_type", "client_credentials"}},
+                         headers, *OAuthErrorHandler::Instance(), session);
+    EXPECT_THAT(response, IsError(ErrorKind::kRestError));
+    EXPECT_THAT(response, HasErrorMessage("temporarily_unavailable"));
+    EXPECT_EQ(server.request_count(), 1);
+  }
 }
 
 TEST(HttpClientTest, PostIsNotRetriedOn500) {
@@ -1252,6 +1429,59 @@ TEST(HttpClientOptionsTest, RejectsInvalidSettingsWithoutEchoingValues) {
   }
   EXPECT_FALSE(HttpClientOptions::FromProperties({{"rest.client.max-retries", "0"}}));
   EXPECT_FALSE(HttpClientOptions::FromProperties({{"rest.client.max-retries", "-1"}}));
+}
+
+TEST(HttpClientRetryTest, KeyLifetimeIncludesResponseCleanupAndOversleep) {
+  using namespace std::chrono_literals;
+  const auto start = std::chrono::steady_clock::time_point{};
+  const detail::KeyWindow window{.start = start, .lifetime = 2s};
+  EXPECT_TRUE(window.AllowsRetry(1s, start + 999ms));
+  EXPECT_FALSE(window.AllowsRetry(1s, start + 1s));
+  EXPECT_FALSE(window.AllowsRetry(1s, start + 1500ms));
+  EXPECT_FALSE(window.AllowsRetry(0ms, start + 2s));
+  EXPECT_FALSE(window.AllowsRetry(0ms, start + 3s));
+  const detail::KeyWindow large{.start = start,
+                                .lifetime = std::chrono::milliseconds{INT64_MAX}};
+  EXPECT_TRUE(large.AllowsRetry(1s, start + 1s));
+  EXPECT_FALSE(large.AllowsRetry(large.lifetime, start + 1s));
+}
+
+TEST(HttpClientOptionsTest, ParsesJavaDurationSyntaxForKeyLifetime) {
+  const std::array<std::pair<const char*, int64_t>, 14> cases{{
+      {"PT30M", 1800000},
+      {"PT0S", 0},
+      {"PT-5M", 0},
+      {"-PT5M", 0},
+      {"P2D", 172800000},
+      {"P2DT3H4M", 183840000},
+      {"PT20.345S", 20345},
+      {"pt20,345s", 20345},
+      {"PT0.000000001S", 0},
+      {"PT-0.5S", 0},
+      {"-PT-6H+3M", 21420000},
+      {"+PT+1S", 1000},
+      {"PT1.S", 1000},
+      {"PT9223372036854775.807S", INT64_MAX},
+  }};
+  for (const auto& [value, millis] : cases) {
+    SCOPED_TRACE(value);
+    ICEBERG_UNWRAP_OR_FAIL(auto options,
+                           HttpClientOptions::FromProperties(
+                               {{"rest.client.idempotency-key-lifetime", value}}));
+    EXPECT_EQ(options.idempotency_key_lifetime, std::chrono::milliseconds(millis));
+  }
+}
+
+TEST(HttpClientOptionsTest, IgnoresMalformedOrOutOfRangeKeyLifetimeLikeJava) {
+  for (const auto* value :
+       {"PT9999999999999H", "PT99999999999999999999H", "garbage", "30m", "", "P", "PT",
+        "P1DT", "PT.5S", "PT1.1234567890S", "PT9223372036854775.807000001S"}) {
+    SCOPED_TRACE(value);
+    ICEBERG_UNWRAP_OR_FAIL(auto options,
+                           HttpClientOptions::FromProperties(
+                               {{"rest.client.idempotency-key-lifetime", value}}));
+    EXPECT_FALSE(options.idempotency_key_lifetime.has_value());
+  }
 }
 
 }  // namespace iceberg::rest

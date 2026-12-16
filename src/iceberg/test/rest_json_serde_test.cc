@@ -803,6 +803,11 @@ INSTANTIATE_TEST_SUITE_P(
 
                       .endpoints = {*Endpoint::Make(HttpMethod::kGet, "/v1/config"),
                                     *Endpoint::Make(HttpMethod::kPost, "/v1/tables")}}},
+        CatalogConfigParam{
+            .test_name = "WithIdempotencyKeyLifetime",
+            .expected_json_str =
+                R"({"defaults":{},"overrides":{},"idempotency-key-lifetime":"PT30M"})",
+            .model = {.idempotency_key_lifetime = "PT30M"}},
         // Only endpoints
         CatalogConfigParam{
             .test_name = "OnlyEndpoints",
@@ -845,6 +850,12 @@ INSTANTIATE_TEST_SUITE_P(
         // Both fields null
         CatalogConfigDeserializeParam{.test_name = "BothNull",
                                       .json_str = R"({"defaults":null,"overrides":null})",
+                                      .expected_model = {}},
+        CatalogConfigDeserializeParam{.test_name = "NullIdempotencyKeyLifetime",
+                                      .json_str = R"({"idempotency-key-lifetime":null})",
+                                      .expected_model = {}},
+        CatalogConfigDeserializeParam{.test_name = "NonStringIdempotencyKeyLifetime",
+                                      .json_str = R"({"idempotency-key-lifetime":123})",
                                       .expected_model = {}},
         // Missing endpoints field, client will uses default endpoints
         CatalogConfigDeserializeParam{

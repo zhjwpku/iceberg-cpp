@@ -26,12 +26,23 @@
 
 #include "iceberg/catalog/rest/http_request.h"
 #include "iceberg/catalog/rest/iceberg_rest_export.h"
+#include "iceberg/result.h"
+
+namespace cpr {
+class Session;
+}
 
 namespace iceberg::rest::detail {
 
+struct KeyWindow;
+
+/// Attach a pre-request check. The window must outlive the session.
+ICEBERG_REST_EXPORT Status CheckKeyBeforeSend(cpr::Session& session, KeyWindow& window);
+
 ICEBERG_REST_EXPORT bool ShouldRetry(const cpr::Response& response, HttpMethod method,
                                      int64_t exec_count, int max_retries,
-                                     bool final_headers_complete = true);
+                                     bool final_headers_complete = true,
+                                     bool keyed = false);
 
 ICEBERG_REST_EXPORT std::chrono::milliseconds RetryInterval(
     const cpr::Response& response, int64_t exec_count,
