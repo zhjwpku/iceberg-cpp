@@ -821,6 +821,27 @@ TEST_F(FileScanTaskReaderTest, OpenAppliesFoldedResidualsOnProjectedRequiredColu
   EXPECT_EQ(next.ValueOrDie(), nullptr);
 }
 
+TEST_F(FileScanTaskReaderTest, IntegerComparisonsRespectNullsAndProjectionOrder) {
+  table_schema_ = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(7, "n", int64()),
+                               SchemaField::MakeRequired(2, "id", int32())});
+  projected_schema_ = std::make_shared<Schema>(
+      std::vector<SchemaField>{table_schema_->fields()[1], table_schema_->fields()[0]});
+  constexpr std::string_view data = "[[null,1],[-4294967296,2],[0,3],[4294967296,4]]";
+  const auto zero = Literal::Long(0);
+  VerifyResidualStream(Expressions::LessThan("n", zero), "[[2,-4294967296]]", {}, true,
+                       data);
+  VerifyResidualStream(Expressions::LessThanOrEqual("n", zero), "[[2,-4294967296],[3,0]]",
+                       {}, true, data);
+  VerifyResidualStream(Expressions::GreaterThan("n", zero), "[[4,4294967296]]", {}, true,
+                       data);
+  VerifyResidualStream(Expressions::GreaterThanOrEqual("n", zero),
+                       "[[3,0],[4,4294967296]]", {}, true, data);
+  VerifyResidualStream(Expressions::Equal("n", zero), "[[3,0]]", {}, true, data);
+  VerifyResidualStream(Expressions::NotEqual("n", zero),
+                       "[[1,null],[2,-4294967296],[4,4294967296]]", {}, true, data);
+}
+
 TEST_F(FileScanTaskReaderTest, OpenAppliesNullableOutOfRangeResiduals) {
   table_schema_ = std::make_shared<Schema>(
       std::vector<SchemaField>{SchemaField::MakeRequired(1, "id", int32()),

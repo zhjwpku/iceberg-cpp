@@ -20,10 +20,13 @@
 #include "iceberg/data/file_scan_task_reader.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nanoarrow/nanoarrow.h>
@@ -33,6 +36,8 @@
 #include "iceberg/data/delete_filter.h"
 #include "iceberg/expression/binder.h"
 #include "iceberg/expression/evaluator.h"
+#include "iceberg/expression/predicate.h"
+#include "iceberg/expression/term.h"
 #include "iceberg/file_reader.h"
 #include "iceberg/manifest/manifest_entry.h"
 #include "iceberg/nanoarrow_status_internal.h"
@@ -107,6 +112,118 @@ Result<ReaderOptions> MakeReaderOptions(
   };
 }
 
+// Bind a direct integer comparison to the physical column once per task. A
+// transformed or nested reference must still use the general row evaluator.
+struct IntegerComparison {
+  using Op = Expression::Operation;
+  size_t column;
+  Op op;
+  int64_t literal;
+
+  static std::optional<IntegerComparison> Compile(const Expression& filter,
+                                                  const Schema& input) {
+    const auto* pred = dynamic_cast<const BoundLiteralPredicate*>(&filter);
+    if (!pred) {
+      return std::nullopt;
+    }
+    switch (pred->op()) {
+      case Op::kLt:
+      case Op::kLtEq:
+      case Op::kGt:
+      case Op::kGtEq:
+      case Op::kEq:
+      case Op::kNotEq:
+        break;
+      default:
+        return std::nullopt;
+    }
+    const auto* ref = dynamic_cast<const BoundReference*>(pred->term().get());
+    if (!ref || pred->literal().type()->type_id() != ref->type()->type_id()) {
+      return std::nullopt;
+    }
+    const auto& value = pred->literal().value();
+    int64_t literal;
+    if (ref->type()->type_id() == TypeId::kInt &&
+        std::holds_alternative<int32_t>(value)) {
+      literal = std::get<int32_t>(value);
+    } else if (ref->type()->type_id() == TypeId::kLong &&
+               std::holds_alternative<int64_t>(value)) {
+      literal = std::get<int64_t>(value);
+    } else {
+      // Includes out-of-range sentinel literals.
+      return std::nullopt;
+    }
+    const auto fields = input.fields();
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (fields[i].field_id() == ref->field_id()) {
+        return IntegerComparison{i, pred->op(), literal};
+      }
+    }
+    return std::nullopt;
+  }
+
+  Result<std::vector<int32_t>> Select(const ArrowSchema& schema, const ArrowArray& batch,
+                                      const std::vector<int32_t>& selection,
+                                      bool all_rows_selected) const {
+    ArrowArrayView view;
+    ArrowError error;
+    ICEBERG_NANOARROW_RETURN_UNEXPECTED_WITH_ERROR(
+        ArrowArrayViewInitFromSchema(&view, &schema, &error), error);
+    internal::ArrowArrayViewGuard guard(&view);
+    ICEBERG_NANOARROW_RETURN_UNEXPECTED_WITH_ERROR(
+        ArrowArrayViewSetArray(&view, &batch, &error), error);
+    ICEBERG_PRECHECK(view.storage_type == NANOARROW_TYPE_STRUCT &&
+                         std::cmp_less(column, view.n_children),
+                     "Missing integer comparison column");
+    const auto* values = view.children[column];
+    if (values->dictionary || (values->storage_type != NANOARROW_TYPE_INT32 &&
+                               values->storage_type != NANOARROW_TYPE_INT64)) {
+      return InvalidArrowData("Expected an integer column for residual filtering");
+    }
+    // The struct offset is relative to the child. Nanoarrow also applies the
+    // child's own offset to the validity bitmap and value buffer.
+    auto select = [&](auto compare) {
+      std::vector<int32_t> kept;
+      kept.reserve(all_rows_selected ? static_cast<size_t>(batch.length)
+                                     : selection.size());
+      auto keep = [&](int32_t i) {
+        const auto row = view.offset + i;
+        // As in Evaluator, null compares unordered and only satisfies !=.
+        const bool matches =
+            ArrowArrayViewIsNull(values, row)
+                ? op == Op::kNotEq
+                : compare(ArrowArrayViewGetIntUnsafe(values, row), literal);
+        if (matches) {
+          kept.push_back(i);
+        }
+      };
+      if (all_rows_selected) {
+        std::ranges::for_each(std::views::iota(0, static_cast<int32_t>(batch.length)),
+                              keep);
+      } else {
+        std::ranges::for_each(selection, keep);
+      }
+      return kept;
+    };
+    switch (op) {
+      case Op::kLt:
+        return select(std::less<>{});
+      case Op::kLtEq:
+        return select(std::less_equal<>{});
+      case Op::kGt:
+        return select(std::greater<>{});
+      case Op::kGtEq:
+        return select(std::greater_equal<>{});
+      case Op::kEq:
+        return select(std::equal_to<>{});
+      case Op::kNotEq:
+        return select(std::not_equal_to<>{});
+      default:
+        return InvalidArgument("Unexpected integer comparison");
+    }
+  }
+};
+
 // Streams one task's rows through optional delete filtering, optional residual
 // evaluation, and projection to the caller's schema. Tasks with deletes and
 // tasks whose residual filter is enforced share the same output projection.
@@ -116,10 +233,12 @@ class TaskStreamSource {
   TaskStreamSource(std::unique_ptr<Reader> reader,
                    std::unique_ptr<DeleteFilter> delete_filter,
                    std::unique_ptr<Evaluator> residual_evaluator,
+                   std::optional<IntegerComparison> integer_comparison,
                    bool project_all_columns, ProjectionContext projection_context)
       : reader_(std::move(reader)),
         delete_filter_(std::move(delete_filter)),
         residual_evaluator_(std::move(residual_evaluator)),
+        integer_comparison_(integer_comparison),
         project_all_columns_(project_all_columns),
         projection_context_(std::move(projection_context)) {}
   Status Close() {
@@ -160,7 +279,7 @@ class TaskStreamSource {
         }
       }
 
-      if (residual_evaluator_ != nullptr) {
+      if (integer_comparison_ || residual_evaluator_ != nullptr) {
         const int64_t candidate_count =
             filtered ? static_cast<int64_t>(selection.size()) : input_batch.length;
         ICEBERG_ASSIGN_OR_RAISE(
@@ -209,6 +328,10 @@ class TaskStreamSource {
     ICEBERG_PRECHECK(std::in_range<int32_t>(input_batch.length),
                      "Batch length {} exceeds int32_t row index capacity",
                      input_batch.length);
+    if (integer_comparison_) {
+      return integer_comparison_->Select(input_arrow_schema, input_batch, selection,
+                                         all_rows_selected);
+    }
     // DeleteFilter preserves existing field positions when adding delete keys.
     ICEBERG_ASSIGN_OR_RAISE(auto row,
                             ArrowArrayStructLike::Make(input_arrow_schema, input_batch));
@@ -238,6 +361,7 @@ class TaskStreamSource {
   std::unique_ptr<Reader> reader_;
   std::unique_ptr<DeleteFilter> delete_filter_;
   std::unique_ptr<Evaluator> residual_evaluator_;
+  std::optional<IntegerComparison> integer_comparison_;
   bool project_all_columns_ = false;
   ProjectionContext projection_context_;
 };
@@ -343,16 +467,20 @@ class FileScanTaskReader::Impl {
                                 properties_.Get(ReaderProperties::kArrowUseLargeList)));
 
     std::unique_ptr<Evaluator> residual_evaluator;
+    std::optional<IntegerComparison> integer_comparison;
     if (apply_residual) {
-      ICEBERG_ASSIGN_OR_RAISE(
-          residual_evaluator,
-          Evaluator::Make(*projected_schema_, task.residual_filter(), case_sensitive_));
+      integer_comparison = IntegerComparison::Compile(*filter, *required_schema);
+      if (!integer_comparison) {
+        ICEBERG_ASSIGN_OR_RAISE(
+            residual_evaluator,
+            Evaluator::Make(*projected_schema_, task.residual_filter(), case_sensitive_));
+      }
     }
 
     const bool project_all_columns = required_schema->SameSchema(*projected_schema_);
     auto task_source = std::make_unique<TaskStreamSource>(
         std::move(reader), std::move(delete_filter), std::move(residual_evaluator),
-        project_all_columns, std::move(projection_context));
+        integer_comparison, project_all_columns, std::move(projection_context));
     return MakeArrowArrayStream(std::move(task_source));
   }
 
