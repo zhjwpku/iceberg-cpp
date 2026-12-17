@@ -429,6 +429,14 @@ Status ValidateParquetTypeCompatibility(
       }
       break;
     case TypeId::kString:
+      if (arrow_type->id() == ::arrow::Type::DICTIONARY) {
+        const auto& dictionary =
+            internal::checked_cast<const ::arrow::DictionaryType&>(*arrow_type);
+        if (dictionary.index_type()->id() == ::arrow::Type::INT32 &&
+            dictionary.value_type()->id() == ::arrow::Type::STRING) {
+          return {};
+        }
+      }
       if (arrow_type->id() == ::arrow::Type::STRING ||
           arrow_type->id() == ::arrow::Type::LARGE_STRING) {
         return {};

@@ -93,6 +93,12 @@ class ICEBERG_EXPORT ReaderProperties : public ConfigBase<ReaderProperties> {
   /// \brief Prune Parquet row groups using statistics, dictionaries, and Bloom filters.
   inline static Entry<bool> kParquetRowGroupFilter{
       "read.parquet.row-group-filter.enabled", true};
+  /// \brief Allow Parquet to return top-level strings as Arrow dictionaries with
+  /// int32 indices when the file has dictionary pages. Inspect each reader's
+  /// schema before consuming batches. Defaults to plain strings. Task readers
+  /// use plain strings for row filtering and for parallel scans.
+  inline static Entry<bool> kParquetPreserveStringDictionary{
+      "read.parquet.preserve-string-dictionary", false};
   /// \brief Skip GenericDatum in Avro reader for better performance.
   /// When true, decode directly from Avro to Arrow without GenericDatum intermediate.
   /// Default: true (skip GenericDatum for better performance).

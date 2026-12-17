@@ -846,6 +846,67 @@ TEST_F(ParquetReaderTest, ReadReorderedFieldsWithNulls) {
   ASSERT_NO_FATAL_FAILURE(VerifyExhausted(*reader));
 }
 
+TEST_F(ParquetReaderTest, PreserveStringDictionaryAcrossBatchesAndProjection) {
+  ASSERT_NO_FATAL_FAILURE(CreateSimpleParquetFile(R"([[1,"blue"],[2,null],[3,"blue"]])"));
+  auto projection = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(2, "renamed", string()),
+                               SchemaField::MakeRequired(1, "id", int32()),
+                               SchemaField::MakeOptional(3, "missing", string())});
+  ReaderProperties properties;
+  properties.Set(ReaderProperties::kBatchSize, int64_t{2});
+  properties.Set(ReaderProperties::kParquetPreserveStringDictionary, true);
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto reader,
+      ReaderFactoryRegistry::Open(FileFormatType::kParquet, {.path = temp_parquet_file_,
+                                                             .io = file_io_,
+                                                             .projection = projection,
+                                                             .properties = properties}));
+  ICEBERG_UNWRAP_OR_FAIL(auto c_schema, reader->Schema());
+  auto schema = ::arrow::ImportSchema(&c_schema).ValueOrDie();
+  ASSERT_EQ(schema->field(0)->name(), "renamed");
+  ASSERT_TRUE(schema->field(0)->nullable());
+  ASSERT_TRUE(schema->field(0)->type()->Equals(
+      ::arrow::dictionary(::arrow::int32(), ::arrow::utf8())));
+  ASSERT_EQ(schema->field(1)->type()->id(), ::arrow::Type::INT32);
+  ASSERT_EQ(schema->field(2)->type()->id(), ::arrow::Type::STRING);
+  for (int size : {2, 1}) {
+    ICEBERG_UNWRAP_OR_FAIL(auto array, reader->Next());
+    ASSERT_TRUE(array.has_value());
+    auto batch = ::arrow::ImportRecordBatch(&*array, schema).ValueOrDie();
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    ASSERT_EQ(batch->num_rows(), size);
+    const auto& names = static_cast<const ::arrow::DictionaryArray&>(*batch->column(0));
+    const auto& values = static_cast<const ::arrow::StringArray&>(*names.dictionary());
+    ASSERT_FALSE(names.IsNull(0));
+    EXPECT_EQ(values.GetString(names.GetValueIndex(0)), "blue");
+    if (size == 2) {
+      EXPECT_TRUE(names.IsNull(1));
+    }
+    EXPECT_EQ(batch->column(2)->null_count(), size);
+  }
+  ASSERT_NO_FATAL_FAILURE(VerifyExhausted(*reader));
+}
+
+TEST_F(ParquetReaderTest, DictionaryRequestLeavesPlainStringsUnencoded) {
+  ASSERT_NO_FATAL_FAILURE(
+      CreateSplitParquetFile(/*row_group_size=*/3, /*dictionary=*/false));
+  auto projection = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(2, "name", string())});
+  ReaderProperties properties;
+  properties.Set(ReaderProperties::kParquetPreserveStringDictionary, true);
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto reader,
+      ReaderFactoryRegistry::Open(FileFormatType::kParquet, {.path = temp_parquet_file_,
+                                                             .io = file_io_,
+                                                             .projection = projection,
+                                                             .properties = properties}));
+  ICEBERG_UNWRAP_OR_FAIL(auto c_schema, reader->Schema());
+  auto schema = ::arrow::ImportSchema(&c_schema).ValueOrDie();
+  ASSERT_EQ(schema->field(0)->type()->id(), ::arrow::Type::STRING);
+  ASSERT_NO_FATAL_FAILURE(VerifyNextBatch(*reader, R"([["Foo"],["Bar"],["Baz"]])"));
+  ASSERT_NO_FATAL_FAILURE(VerifyExhausted(*reader));
+}
+
 TEST_F(ParquetReaderTest, ReadWithBatchSize) {
   CreateSimpleParquetFile();
 

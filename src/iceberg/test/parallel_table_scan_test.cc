@@ -515,6 +515,25 @@ TEST_P(ParallelTableScanTest, OneLargeRowGroupWithoutOffsets) {
   ExpectParallelMatches(metadata, settings, ExpectedRows(files));
 }
 
+TEST_P(ParallelTableScanTest, DictionaryRequestsKeepTheSharedStringLayout) {
+  ICEBERG_UNWRAP_OR_FAIL(auto file, WriteDataFile("dictionary.parquet", 0, 20));
+  const std::vector<WrittenFile> files{file};
+  ScanSettings settings;
+  ICEBERG_UNWRAP_OR_FAIL(auto scan, BuildScan(MakeMetadata(files), settings));
+  ICEBERG_UNWRAP_OR_FAIL(auto groups, scan->PlanTasksStream());
+  auto options = ReaderOptions(settings);
+  options.properties["read.parquet.preserve-string-dictionary"] = "true";
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto stream,
+      ParallelScanReader::Open(std::move(groups), {.reader_options = std::move(options),
+                                                   .executor = &executor_,
+                                                   .worker_count = 2,
+                                                   .max_queued_batches = 4,
+                                                   .max_queued_bytes = 1 << 20}));
+  ICEBERG_UNWRAP_OR_FAIL(auto rows, CollectRows(&stream));
+  EXPECT_EQ(rows, ExpectedRows(files));
+}
+
 TEST_P(ParallelTableScanTest, ManySmallFiles) {
   std::vector<WrittenFile> files;
   for (int file = 0; file < 60; ++file) {

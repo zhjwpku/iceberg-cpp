@@ -330,6 +330,9 @@ class FileScanTaskReader::Impl {
         MakeReaderOptions(task, io_, required_schema, filter, case_sensitive_,
                           name_mapping_, properties_, data_file->first_row_id,
                           data_file->data_sequence_number));
+    // The delete and residual evaluators interpret batches using the projected
+    // Iceberg types, which describe plain strings.
+    options.properties.Unset(ReaderProperties::kParquetPreserveStringDictionary);
     ICEBERG_ASSIGN_OR_RAISE(auto reader,
                             ReaderFactoryRegistry::Open(data_file->file_format, options));
 

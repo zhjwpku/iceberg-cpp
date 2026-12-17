@@ -787,6 +787,38 @@ TEST_F(FileScanTaskReaderTest, OpenWithPositionDeletesFiltersRowsAndPrunesPos) {
   ASSERT_NO_FATAL_FAILURE(VerifyStream(&stream, R"([[1, "Foo"], [3, "Baz"]])"));
 }
 
+TEST_F(FileScanTaskReaderTest, StringDictionariesAreLimitedToPassThroughTasks) {
+  ICEBERG_UNWRAP_OR_FAIL(auto file,
+                         MakeDataFile(table_schema_, std::string(kResidualDataJson)));
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto position_delete,
+      MakePositionDeleteFile(CreateNewTempFilePathWithSuffix(".parquet"), {1},
+                             file->file_path));
+  FileScanTaskReader::Options options{
+      .io = file_io_,
+      .table_schema = table_schema_,
+      .projected_schema = projected_schema_,
+      .properties = {{ReaderProperties::kParquetPreserveStringDictionary.key(), "true"}},
+      .apply_residuals = true,
+  };
+  ICEBERG_UNWRAP_OR_FAIL(auto reader, FileScanTaskReader::Make(std::move(options)));
+  FileScanTask filtered(file, {}, Expressions::Equal("name", Literal::String("Bar")));
+  ICEBERG_UNWRAP_OR_FAIL(auto filtered_stream, reader->Open(filtered));
+  ASSERT_NO_FATAL_FAILURE(VerifyStream(&filtered_stream, R"([[2,"Bar"]])"));
+  FileScanTask deleted(file, {position_delete});
+  ICEBERG_UNWRAP_OR_FAIL(auto deleted_stream, reader->Open(deleted));
+  ASSERT_NO_FATAL_FAILURE(VerifyStream(&deleted_stream, R"([[1,"Foo"],[3,"Baz"]])"));
+  // A filtered task must not disable dictionaries for subsequent tasks.
+  FileScanTask plain(file);
+  ICEBERG_UNWRAP_OR_FAIL(auto plain_stream, reader->Open(plain));
+  auto batches = ::arrow::ImportRecordBatchReader(&plain_stream).ValueOrDie();
+  EXPECT_EQ(batches->schema()->field(1)->type()->id(), ::arrow::Type::DICTIONARY);
+  auto batch = batches->Next().ValueOrDie();
+  ASSERT_NE(batch, nullptr);
+  EXPECT_TRUE(batch->ValidateFull().ok());
+  EXPECT_EQ(batch->num_rows(), 3);
+}
+
 TEST_F(FileScanTaskReaderTest, OpenAppliesResidualFilterWithoutDeletes) {
   ASSERT_NO_FATAL_FAILURE(VerifyResidualStream(
       Expressions::GreaterThan("id", Literal::Int(1)), R"([[2, "Bar"], [3, "Baz"]])"));

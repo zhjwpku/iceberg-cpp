@@ -88,6 +88,49 @@ Result<SchemaProjection> BuildProjection(
   return Project(read_schema, reader->manifest(), id_to_constant);
 }
 
+// Request dictionaries only for top-level strings with dictionary pages in
+// every row group. Asking Arrow to encode plain files can cost more than it saves.
+void ConfigureStringDictionaries(const ::parquet::FileMetaData& metadata,
+                                 ::parquet::ArrowReaderProperties& properties) {
+  for (int i = 0; i < metadata.num_columns(); ++i) {
+    const auto* column = metadata.schema()->Column(i);
+    if (column->physical_type() != ::parquet::Type::BYTE_ARRAY ||
+        !column->logical_type() || !column->logical_type()->is_string() ||
+        column->path()->ToDotVector().size() != 1) {
+      continue;
+    }
+    bool encoded = metadata.num_row_groups() > 0;
+    for (int group = 0; encoded && group < metadata.num_row_groups(); ++group) {
+      encoded = metadata.RowGroup(group)->ColumnChunk(i)->has_dictionary_page();
+    }
+    if (encoded) {
+      properties.set_read_dictionary(i, true);
+    }
+  }
+}
+
+// ProjectRecordBatch casts to the output field type. Preserve the physical
+// dictionary there while retaining Iceberg's names, nullability and field IDs.
+std::shared_ptr<::arrow::Schema> WithStringDictionaries(
+    const ::arrow::Schema& output, const ::arrow::Schema& physical,
+    const SchemaProjection& projection) {
+  auto fields = output.fields();
+  for (size_t i = 0; i < projection.fields.size(); ++i) {
+    const auto& field = projection.fields[i];
+    if (field.kind != FieldProjection::Kind::kProjected ||
+        fields[i]->type()->id() != ::arrow::Type::STRING) {
+      continue;
+    }
+    // ValidateListTypes has checked the physical index for every projected field.
+    const auto index = static_cast<int>(std::get<size_t>(field.from));
+    const auto& type = physical.field(index)->type();
+    if (type->id() == ::arrow::Type::DICTIONARY) {
+      fields[i] = fields[i]->WithType(type);
+    }
+  }
+  return ::arrow::schema(std::move(fields), output.metadata());
+}
+
 // Stored ARROW:schema metadata can override ArrowReaderProperties::set_list_type().
 // Reject a conflicting output layout before any arrays are interpreted or emitted.
 Status ValidateListTypes(const ::arrow::FieldVector& fields,
@@ -178,6 +221,11 @@ class ParquetReader::Impl {
     ICEBERG_ASSIGN_OR_RAISE(input_stream_, OpenInputStream(options));
     auto file_reader =
         ::parquet::ParquetFileReader::Open(input_stream_, reader_properties);
+    preserve_string_dictionary_ =
+        options.properties.Get(ReaderProperties::kParquetPreserveStringDictionary);
+    if (preserve_string_dictionary_) {
+      ConfigureStringDictionaries(*file_reader->metadata(), arrow_reader_properties);
+    }
     ICEBERG_ARROW_ASSIGN_OR_RETURN(
         reader_, ::parquet::arrow::FileReader::Make(pool_, std::move(file_reader),
                                                     arrow_reader_properties));
@@ -393,6 +441,11 @@ class ParquetReader::Impl {
     ICEBERG_RETURN_UNEXPECTED(
         ValidateListTypes(context->record_batch_reader_->schema()->fields(),
                           projection_.fields, use_large_list_));
+    if (preserve_string_dictionary_) {
+      context->output_arrow_schema_ =
+          WithStringDictionaries(*context->output_arrow_schema_,
+                                 *context->record_batch_reader_->schema(), projection_);
+    }
     context_ = std::move(context);
     return {};
   }
@@ -404,6 +457,7 @@ class ParquetReader::Impl {
   std::vector<int> row_group_indices_;
   // Whether to read list columns as large_list (64-bit offsets).
   bool use_large_list_ = false;
+  bool preserve_string_dictionary_ = false;
   // Schema to read from the Parquet file.
   std::shared_ptr<::iceberg::Schema> read_schema_;
   // Footer-statistics filter for row group pruning, if enabled.

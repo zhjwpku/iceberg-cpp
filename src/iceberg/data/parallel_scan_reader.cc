@@ -654,6 +654,10 @@ Result<ArrowArrayStream> OpenParallelScan(FileScanTaskGroupStreamPtr groups,
 
   ICEBERG_PRECHECK(options.executor != nullptr, "Executor must not be null");
 
+  // All workers must emit one physical schema, including when files have
+  // different encodings or only some tasks need row filtering.
+  options.reader_options.properties.erase(
+      ReaderProperties::kParquetPreserveStringDictionary.key());
   options.reader_options.apply_residuals = true;
   const auto properties = ReaderProperties::FromMap(options.reader_options.properties);
 
