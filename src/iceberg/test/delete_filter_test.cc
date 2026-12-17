@@ -1221,6 +1221,59 @@ TEST_F(DeleteFilterTest, DeletionVectorComputeAliveRows) {
   ExpectAliveRows(alive.value(), {0, 2, 4});
 }
 
+TEST_F(DeleteFilterTest, SlicedBatchWithNullableLongKeyAndOverlappingDeletes) {
+  table_schema_ = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeRequired(1, "id", int32()),
+                               SchemaField::MakeOptional(7, "key", int64())});
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto eq, EqualityDeleteFile("eq-long.parquet",
+                                  "[[0,null],[0,4294967297],[0,4294967297]]", {7}));
+  ICEBERG_UNWRAP_OR_FAIL(auto pos, PositionDeleteFile("pos-long.parquet", {13, 14}));
+  std::vector<std::shared_ptr<DataFile>> files{eq, pos};
+  auto counter = std::make_shared<DeleteCounter>();
+  ICEBERG_UNWRAP_OR_FAIL(auto filter,
+                         DeleteFilter::Make(std::string(kDataPath), files, table_schema_,
+                                            Project({1}), file_io_, true, counter));
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto batch,
+      MakeBatch(
+          *filter->RequiredSchema(),
+          "[[0,null,10],[1,1,11],[2,null,12],[3,4294967297,13],[4,-1,14],[5,2,15]]"));
+  // Slice the parent only. Child offsets remain relative to the original array.
+  batch.array.offset = 1;
+  batch.array.length = 5;
+  ICEBERG_UNWRAP_OR_FAIL(auto alive, filter->ComputeAliveRows(batch.schema, batch.array));
+  ExpectAliveRows(alive, {0, 4});
+  EXPECT_EQ(counter->Get(), 3);
+
+  // The row API must reuse the same index, independently of position deletes.
+  ICEBERG_UNWRAP_OR_FAIL(auto predicate, filter->EqDeletedRowFilter());
+  ICEBERG_UNWRAP_OR_FAIL(auto row, ArrowArrayStructLike::Make(batch.schema, batch.array));
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_THAT(row->Reset(i), IsOk());
+    ICEBERG_UNWRAP_OR_FAIL(bool kept, predicate(*row));
+    EXPECT_EQ(kept, i != 1 && i != 2);
+  }
+}
+
+TEST_F(DeleteFilterTest, IntegerAndStringDeleteGroupsShareRowFiltering) {
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto by_id,
+      EqualityDeleteFile("eq-int.parquet", R"([[3,"unused","unused"]])", {1}));
+  ICEBERG_UNWRAP_OR_FAIL(
+      auto by_name,
+      EqualityDeleteFile("eq-name.parquet", R"([[0,"Bob","unused"]])", {2}));
+  std::vector<std::shared_ptr<DataFile>> files{by_id, by_name};
+  ICEBERG_UNWRAP_OR_FAIL(auto filter,
+                         DeleteFilter::Make(std::string(kDataPath), files, table_schema_,
+                                            Project({2}), file_io_));
+  ICEBERG_UNWRAP_OR_FAIL(auto batch,
+                         MakeBatch(*filter->RequiredSchema(),
+                                   R"([["Alice",1],["Bob",2],["Carol",3],["Bob",3]])"));
+  ICEBERG_UNWRAP_OR_FAIL(auto alive, filter->ComputeAliveRows(batch.schema, batch.array));
+  ExpectAliveRows(alive, {0});
+}
+
 TEST_F(DeleteFilterTest, CounterAccumulatesAcrossBatches) {
   ICEBERG_UNWRAP_OR_FAIL(auto pos_delete,
                          PositionDeleteFile("pos-multi-batch.parquet", {1}));

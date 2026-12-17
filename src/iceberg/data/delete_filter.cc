@@ -28,10 +28,15 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include <nanoarrow/nanoarrow.h>
+
+#include "iceberg/arrow_c_data_guard_internal.h"
 #include "iceberg/manifest/manifest_entry.h"
 #include "iceberg/metadata_columns.h"
+#include "iceberg/nanoarrow_status_internal.h"
 #include "iceberg/result.h"
 #include "iceberg/row/arrow_array_wrapper.h"
 #include "iceberg/schema.h"
@@ -400,6 +405,47 @@ void AddIdOnce(std::vector<int32_t>& ids, std::unordered_set<int32_t>& seen,
 }  // namespace
 
 struct DeleteFilter::EqDeleteGroup {
+  // A single top-level integer key needs neither a projected StructLike nor
+  // an arena allocation for every distinct key. Iceberg null keys match nulls.
+  struct IntegerKeys {
+    size_t column;
+    TypeId type;
+    std::unordered_set<int64_t> values;
+    bool has_null = false;
+
+    Status Insert(const StructLike& key) {
+      ICEBERG_ASSIGN_OR_RAISE(auto value, key.GetField(0));
+      if (std::holds_alternative<std::monostate>(value)) {
+        has_null = true;
+      } else if (type == TypeId::kLong && std::holds_alternative<int64_t>(value)) {
+        values.insert(std::get<int64_t>(value));
+      } else if (type == TypeId::kInt && std::holds_alternative<int32_t>(value)) {
+        values.insert(std::get<int32_t>(value));
+      } else {
+        return InvalidArrowData("Expected an integer equality delete key");
+      }
+      return {};
+    }
+  };
+
+  Result<bool> Contains(const StructLike& row) const {
+    if (integers) {
+      ICEBERG_ASSIGN_OR_RAISE(auto value, row.GetField(integers->column));
+      if (std::holds_alternative<std::monostate>(value)) {
+        return integers->has_null;
+      }
+      if (integers->type == TypeId::kLong) {
+        auto* key = std::get_if<int64_t>(&value);
+        return key && integers->values.contains(*key);
+      }
+      auto* key = std::get_if<int32_t>(&value);
+      return key && integers->values.contains(*key);
+    }
+    row_projection->Wrap(row);
+    return delete_set->Contains(*row_projection);
+  }
+
+  std::optional<IntegerKeys> integers;
   std::unique_ptr<ProjectedStructLike> row_projection;
   std::unique_ptr<UncheckedStructLikeSet> delete_set;
 };
@@ -663,15 +709,31 @@ Status DeleteFilter::EnsureEqualityDeletesLoaded() const {
                             ProjectEqualityKeyFields(*required_schema_, field_ids));
     auto equality_type = std::make_shared<StructType>(std::move(fields));
 
-    ICEBERG_ASSIGN_OR_RAISE(auto row_projection, ProjectedStructLike::BuildProjection(
-                                                     *required_schema_, *equality_type));
-    auto project_row = std::make_unique<ProjectedStructLike>(std::move(row_projection));
-    ICEBERG_ASSIGN_OR_RAISE(auto delete_set,
-                            delete_loader_.LoadEqualityDeletes(files, *equality_type));
-    groups.push_back(std::make_unique<EqDeleteGroup>(EqDeleteGroup{
-        .row_projection = std::move(project_row),
-        .delete_set = std::move(delete_set),
-    }));
+    auto group = std::make_unique<EqDeleteGroup>();
+    if (field_ids.size() == 1) {
+      auto column = FindFieldIndexById(required_schema_->fields(), *field_ids.begin());
+      if (column) {
+        const auto type = required_schema_->fields()[*column].type()->type_id();
+        if (type == TypeId::kInt || type == TypeId::kLong) {
+          group->integers.emplace(
+              EqDeleteGroup::IntegerKeys{.column = *column, .type = type, .values = {}});
+        }
+      }
+    }
+    if (group->integers) {
+      ICEBERG_RETURN_UNEXPECTED(delete_loader_.VisitEqualityDeletes(
+          files, *equality_type,
+          [&](const StructLike& key) { return group->integers->Insert(key); }));
+    } else {
+      ICEBERG_ASSIGN_OR_RAISE(
+          auto row_projection,
+          ProjectedStructLike::BuildProjection(*required_schema_, *equality_type));
+      group->row_projection =
+          std::make_unique<ProjectedStructLike>(std::move(row_projection));
+      ICEBERG_ASSIGN_OR_RAISE(group->delete_set,
+                              delete_loader_.LoadEqualityDeletes(files, *equality_type));
+    }
+    groups.push_back(std::move(group));
   }
 
   eq_groups_ = std::move(groups);
@@ -708,9 +770,7 @@ Result<std::function<Result<bool>(const StructLike&)>> DeleteFilter::EqDeletedRo
   if (!eq_deleted_row_filter_cache_) {
     eq_deleted_row_filter_cache_ = [this](const StructLike& row) -> Result<bool> {
       for (const auto& group : eq_groups_) {
-        auto& projected_row = *group->row_projection;
-        projected_row.Wrap(row);
-        ICEBERG_ASSIGN_OR_RAISE(auto matched, group->delete_set->Contains(projected_row));
+        ICEBERG_ASSIGN_OR_RAISE(auto matched, group->Contains(row));
         if (matched) {
           return false;
         }
@@ -750,6 +810,66 @@ Result<AliveRowSelection> DeleteFilter::ComputeAliveRows(const ArrowSchema& batc
       batch.length <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
       "Batch length {} exceeds int32_t row index capacity", batch.length);
   result.indices.reserve(static_cast<size_t>(batch.length));
+
+  // Probe positions and a single integer key directly from the validated
+  // Arrow views. A struct slice shifts all child indices by its own offset.
+  if (eq_groups_.empty() || (eq_groups_.size() == 1 && eq_groups_[0]->integers)) {
+    ArrowArrayView view;
+    ArrowError error;
+    ICEBERG_NANOARROW_RETURN_UNEXPECTED_WITH_ERROR(
+        ArrowArrayViewInitFromSchema(&view, &batch_schema, &error), error);
+    internal::ArrowArrayViewGuard guard(&view);
+    ICEBERG_NANOARROW_RETURN_UNEXPECTED_WITH_ERROR(
+        ArrowArrayViewSetArray(&view, &batch, &error), error);
+    if (view.storage_type != NANOARROW_TYPE_STRUCT) {
+      return InvalidArrowData("Expected a struct batch for delete filtering");
+    }
+    const ArrowArrayView* positions = nullptr;
+    if (pos_field_position_) {
+      ICEBERG_PRECHECK(std::cmp_less(*pos_field_position_, view.n_children),
+                       "Missing position column");
+      positions = view.children[*pos_field_position_];
+      if (positions->storage_type != NANOARROW_TYPE_INT64 || positions->dictionary) {
+        return InvalidArrowData("Position delete filtering requires non-null int64 _pos");
+      }
+    }
+    const auto* keys = eq_groups_.empty() ? nullptr : &*eq_groups_[0]->integers;
+    const ArrowArrayView* column = nullptr;
+    if (keys) {
+      ICEBERG_PRECHECK(std::cmp_less(keys->column, view.n_children),
+                       "Missing equality delete column");
+      column = view.children[keys->column];
+      const auto expected =
+          keys->type == TypeId::kLong ? NANOARROW_TYPE_INT64 : NANOARROW_TYPE_INT32;
+      if (column->storage_type != expected || column->dictionary) {
+        return InvalidArrowData("Unexpected type for integer equality delete key");
+      }
+    }
+    for (int32_t i = 0; i < batch.length; ++i) {
+      const auto index = view.offset + i;
+      if (positions) {
+        if (ArrowArrayViewIsNull(positions, index)) {
+          return InvalidArrowData(
+              "Position delete filtering requires non-null int64 _pos");
+        }
+        if (pos_index_.IsDeleted(ArrowArrayViewGetIntUnsafe(positions, index))) {
+          continue;
+        }
+      }
+      if (keys &&
+          (ArrowArrayViewIsNull(column, index)
+               ? keys->has_null
+               : keys->values.contains(ArrowArrayViewGetIntUnsafe(column, index)))) {
+        continue;
+      }
+      result.indices.push_back(i);
+    }
+    if (counter_ && result.alive_count() != batch.length) {
+      counter_->Increment(batch.length - result.alive_count());
+    }
+    return result;
+  }
+
   ICEBERG_ASSIGN_OR_RAISE(auto row, ArrowArrayStructLike::Make(batch_schema, batch));
 
   for (int64_t i = 0; i < batch.length; ++i) {
@@ -770,10 +890,7 @@ Result<AliveRowSelection> DeleteFilter::ComputeAliveRows(const ArrowSchema& batc
 
     if (!deleted) {
       for (const auto& eq_group : eq_groups_) {
-        auto& projected_row = *eq_group->row_projection;
-        projected_row.Wrap(*row);
-        ICEBERG_ASSIGN_OR_RAISE(auto matched,
-                                eq_group->delete_set->Contains(projected_row));
+        ICEBERG_ASSIGN_OR_RAISE(auto matched, eq_group->Contains(*row));
         if (matched) {
           deleted = true;
           break;
@@ -783,11 +900,12 @@ Result<AliveRowSelection> DeleteFilter::ComputeAliveRows(const ArrowSchema& batc
 
     if (!deleted) {
       result.indices.push_back(static_cast<int32_t>(i));
-    } else if (counter_ != nullptr) {
-      counter_->Increment();
     }
   }
 
+  if (counter_ && result.alive_count() != batch.length) {
+    counter_->Increment(batch.length - result.alive_count());
+  }
   return result;
 }
 

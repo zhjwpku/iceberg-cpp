@@ -235,7 +235,16 @@ Result<std::unique_ptr<UncheckedStructLikeSet>> DeleteLoader::LoadEqualityDelete
     std::span<const std::shared_ptr<DataFile>> delete_files,
     const StructType& equality_type) const {
   auto eq_set = std::make_unique<UncheckedStructLikeSet>(equality_type);
+  ICEBERG_RETURN_UNEXPECTED(
+      VisitEqualityDeletes(delete_files, equality_type,
+                           [&](const StructLike& key) { return eq_set->Insert(key); }));
+  return eq_set;
+}
 
+Status DeleteLoader::VisitEqualityDeletes(
+    std::span<const std::shared_ptr<DataFile>> delete_files,
+    const StructType& equality_type,
+    const std::function<Status(const StructLike&)>& visit) const {
   std::shared_ptr<Schema> projection = equality_type.ToSchema();
 
   for (const auto& file : delete_files) {
@@ -261,14 +270,14 @@ Result<std::unique_ptr<UncheckedStructLikeSet>> DeleteLoader::LoadEqualityDelete
         if (i > 0) {
           ICEBERG_RETURN_UNEXPECTED(row->Reset(i));
         }
-        ICEBERG_RETURN_UNEXPECTED(eq_set->Insert(*row));
+        ICEBERG_RETURN_UNEXPECTED(visit(*row));
       }
     }
 
     ICEBERG_RETURN_UNEXPECTED(reader->Close());
   }
 
-  return eq_set;
+  return {};
 }
 
 }  // namespace iceberg

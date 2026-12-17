@@ -22,6 +22,7 @@
 /// \file iceberg/data/delete_loader.h
 /// Loads position and equality delete files into in-memory indexes.
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -66,6 +67,14 @@ class ICEBERG_DATA_EXPORT DeleteLoader {
       const StructType& equality_type) const;
 
  private:
+  friend class DeleteFilter;
+
+  // Stream keys into the chosen index without materializing a second set.
+  Status VisitEqualityDeletes(
+      std::span<const std::shared_ptr<DataFile>> delete_files,
+      const StructType& equality_type,
+      const std::function<Status(const StructLike&)>& visit) const;
+
   /// \brief Load a single position delete file into the index.
   Status LoadPositionDelete(const DataFile& file, PositionDeleteIndex& index,
                             std::string_view data_file_path) const;
