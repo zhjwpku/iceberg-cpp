@@ -178,6 +178,32 @@ TEST(ProjectBatchTest, ProjectColumnsWithoutRowFiltering) {
                      R"([[1,"a"],[2,"b"],[3,"c"]])");
 }
 
+TEST(ProjectBatchTest, ArrowReusesSlicedColumnsForIdentitySelection) {
+  auto schema = MakeFullSchema();
+  Schema projected({SchemaField::MakeOptional(2, "name", string()),
+                    SchemaField::MakeRequired(1, "id", int32())});
+  auto batch =
+      MakeBatch(*schema, R"([[1,"a",1.0],[2,null,2.0],[3,"c",3.0]])")->Slice(1, 2);
+  auto result =
+      RunProjectBatch(*batch, {0, 1}, *schema, projected, ArrowComputeFunction());
+  ASSERT_EQ(result->num_columns(), 2);
+  EXPECT_EQ(result->column(0)->data()->buffers[2]->data(),
+            batch->column(1)->data()->buffers[2]->data());
+  EXPECT_EQ(result->column(1)->data()->buffers[1]->data(),
+            batch->column(0)->data()->buffers[1]->data());
+  batch.reset();
+  EXPECT_TRUE(result->ValidateFull().ok());
+  EXPECT_TRUE(result->Equals(*MakeBatch(projected, R"([[null,2],["c",3]])")));
+}
+
+TEST(ProjectBatchTest, FullLengthSelectionCanReorderOrRepeatRows) {
+  auto schema = MakeFullSchema();
+  Schema projected({SchemaField::MakeRequired(1, "id", int32())});
+  auto batch = MakeBatch(*schema, R"([[1,"a",1.0],[2,"b",2.0],[3,"c",3.0]])");
+  ExpectProjectBatch(*batch, {0, 2, 1}, *schema, projected, "[[1],[3],[2]]");
+  ExpectProjectBatch(*batch, {0, 1, 1}, *schema, projected, "[[1],[2],[2]]");
+}
+
 TEST(ProjectBatchTest, ProjectSelectedRowsAndReorderColumns) {
   auto full_schema = MakeFullSchema();
   // Reorder: score(3) before name(2), drop id(1).

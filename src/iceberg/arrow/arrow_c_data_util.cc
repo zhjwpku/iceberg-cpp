@@ -17,9 +17,11 @@
  * under the License.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -87,13 +89,19 @@ Result<ArrowArray> ProjectBatchArrowCompute(ArrowArray* input_batch,
       auto input_record_batch,
       ::arrow::ImportRecordBatch(input_batch, state->input_schema));
 
+  // A delete-aware scan can drop helper columns even when no row was deleted.
+  // An equal-length selection can still reorder or duplicate rows.
+  const bool identity = std::ranges::equal(
+      row_indices, std::views::iota(int64_t{0}, input_record_batch->num_rows()));
+  std::shared_ptr<::arrow::Int32Array> index_array;
   const int32_t empty_index = 0;
-  // Buffer::Wrap needs a valid pointer even when the zero-length buffer is never read.
-  const int32_t* row_indices_data =
-      row_indices.empty() ? &empty_index : row_indices.data();
-  auto index_array = std::make_shared<::arrow::Int32Array>(
-      static_cast<int64_t>(row_indices.size()),
-      ::arrow::Buffer::Wrap(row_indices_data, row_indices.size()));
+  if (!identity) {
+    // Buffer::Wrap needs a valid pointer even for a zero-length buffer.
+    const auto* data = row_indices.empty() ? &empty_index : row_indices.data();
+    index_array = std::make_shared<::arrow::Int32Array>(
+        static_cast<int64_t>(row_indices.size()),
+        ::arrow::Buffer::Wrap(data, row_indices.size()));
+  }
 
   std::vector<std::shared_ptr<::arrow::Array>> output_columns;
   output_columns.reserve(projection.selected_field_indices().size());
@@ -101,6 +109,10 @@ Result<ArrowArray> ProjectBatchArrowCompute(ArrowArray* input_batch,
     ICEBERG_PRECHECK(input_index >= 0 && input_index < input_record_batch->num_columns(),
                      "Input field index {} out of range for batch with {} columns",
                      input_index, input_record_batch->num_columns());
+    if (identity) {
+      output_columns.push_back(input_record_batch->column(input_index));
+      continue;
+    }
     ICEBERG_ARROW_ASSIGN_OR_RETURN(
         auto taken_column,
         ::arrow::compute::Take(*input_record_batch->column(input_index), *index_array));
